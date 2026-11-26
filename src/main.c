@@ -33,6 +33,8 @@ int app_main(int argc, char **argv) {
             opts.no_stealth = true;
         } else if (fnp_strcmp(a, "--force") == 0) {
             opts.force = true;
+        } else if (fnp_strcmp(a, "--kv") == 0) {
+            opts.emit_kv = true;
         } else if (fnp_strcmp(a, "-h") == 0 || fnp_strcmp(a, "--help") == 0) {
             fnp_print_usage(argc > 0 ? argv[0] : "fnp");
             return 0;

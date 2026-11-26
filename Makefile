@@ -69,7 +69,7 @@ apk:
 	bash overlay_app/build_apk.sh
 
 install-apk: deploy apk
-	$(ADB) -s $(ADB_SERIAL) push build/FNPPanel-v4.6.1.apk /data/local/tmp/.fnp_panel.apk
+	$(ADB) -s $(ADB_SERIAL) push build/FNPPanel-v4.6.2.apk /data/local/tmp/.fnp_panel.apk
 	$(ADB) -s $(ADB_SERIAL) shell 'su -c "pm install -r /data/local/tmp/.fnp_panel.apk && rm -f /data/local/tmp/.fnp_panel.apk"'
 
 clean:

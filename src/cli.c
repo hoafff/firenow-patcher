@@ -680,6 +680,56 @@ int fnp_run_interactive(const CliOptions *opts) {
 // One-shot CLI execution (applies & exits immediately -> zero background proc)
 // ============================================================================
 
+static void emit_state_kv_live(const ProcMemSession *sess, const PatchState *st, const ComboStore *combos) {
+    fnp_printf("ok=1\n");
+    fnp_printf("pid=%d\n", sess->pid);
+    fnp_printf("tracer=%d\n", (int)sess->status.tracer_pid);
+    fnp_printf("base=0x%016llX\n", (unsigned long long)sess->il2cpp_base);
+    fnp_printf("active=%u\n", (unsigned int)fnp_state_count_active(st));
+    fnp_printf("gameplay=%u\n", (unsigned int)fnp_state_count_active_gameplay(st));
+    for (size_t i = 0; i < FNP_BUILTIN_PRESET_CNT; i++) {
+        const PresetDef *p = &g_builtin_presets[i];
+        fnp_printf("p.%s=%d\n", p->cli_name, fnp_state_matches(st, p->toggles, p->tiers) ? 1 : 0);
+    }
+    for (size_t i = 0; i < FNP_TOGGLE_COUNT; i++) {
+        fnp_printf("t.%s=%d\n", g_toggles[i].key, st->toggles[i] ? 1 : 0);
+    }
+    for (size_t i = 0; i < FNP_TIER_COUNT; i++) {
+        fnp_printf("r.%s=%u\n", g_tiers[i].key, (unsigned int)st->tiers[i]);
+    }
+    for (size_t i = 0; i < combos->count; i++) {
+        const SavedCombo *c = &combos->items[i];
+        fnp_printf("c.%u=%s|%u|%d\n", (unsigned int)i, c->name,
+                   (unsigned int)fnp_combo_count_items(c),
+                   fnp_state_matches(st, c->toggles, c->tiers) ? 1 : 0);
+    }
+}
+
+static void emit_state_kv_err(const char *err_msg, const ComboStore *combos) {
+    fnp_printf("ok=0\n");
+    fnp_printf("err=%s\n", err_msg ? err_msg : "");
+    for (size_t i = 0; i < combos->count; i++) {
+        const SavedCombo *c = &combos->items[i];
+        fnp_printf("c.%u=%s|%u|0\n", (unsigned int)i, c->name,
+                   (unsigned int)fnp_combo_count_items(c));
+    }
+}
+
+static void emit_state_kv_connect(const CliOptions *opts, const ComboStore *combos) {
+    ProcMemSession sess;
+    fnp_session_init(&sess);
+    MemBackend mem;
+    PatchState st;
+    fnp_state_init(&st);
+    char err[256] = {0};
+    if (connect_and_sync(opts, &sess, &mem, &st, err, sizeof(err))) {
+        emit_state_kv_live(&sess, &st, combos);
+        fnp_session_close(&sess);
+    } else {
+        emit_state_kv_err(err, combos);
+    }
+}
+
 static bool cli_auto_enable_stealth_if_needed(const CliOptions *opts, MemBackend *mem, PatchState *st,
                                               char *err, size_t err_cap) {
     if (opts->no_stealth || st->toggles[g_stealth_on_order[0]]) return true;
@@ -717,77 +767,58 @@ int fnp_run_command(const CliOptions *opts, int argc, char **argv) {
             return 0;
         }
         if (fnp_strcasecmp(sub, "delete") == 0) {
-            if (argc < 3) { fnp_eprintf("Thiếu tên combo cần xóa.\n"); return 2; }
-            int idx = fnp_combos_find(&combos, argv[2]);
-            if (idx < 0) { fnp_eprintf("Không tìm thấy combo '%s'.\n", argv[2]); return 1; }
-            for (size_t j = (size_t)idx; j + 1 < combos.count; j++) combos.items[j] = combos.items[j + 1];
-            combos.count--;
-            if (!fnp_combos_save(&combos, opts->data_dir, opts->combo_path, err, sizeof(err))) {
-                fnp_eprintf("[LỖI] %s\n", err);
-                return 1;
+            int drc = 0;
+            if (argc < 3) { fnp_eprintf("Thiếu tên combo cần xóa.\n"); drc = 2; }
+            else {
+                int idx = fnp_combos_find(&combos, argv[2]);
+                if (idx < 0) { fnp_eprintf("Không tìm thấy combo '%s'.\n", argv[2]); drc = 1; }
+                else {
+                    for (size_t j = (size_t)idx; j + 1 < combos.count; j++) combos.items[j] = combos.items[j + 1];
+                    combos.count--;
+                    if (!fnp_combos_save(&combos, opts->data_dir, opts->combo_path, err, sizeof(err))) {
+                        fnp_eprintf("[LỖI] %s\n", err);
+                        drc = 1;
+                    } else {
+                        fnp_printf("Đã xóa combo '%s'.\n", argv[2]);
+                    }
+                }
             }
-            fnp_printf("Đã xóa combo '%s'.\n", argv[2]);
-            return 0;
+            if (opts->emit_kv) {
+                fnp_printf("---FNP_KV---\n");
+                emit_state_kv_connect(opts, &combos);
+            }
+            return drc;
         }
         if (fnp_strcasecmp(sub, "rename") == 0) {
-            if (argc < 4) { fnp_eprintf("Cách dùng: combo rename <tên_cũ> <tên_mới>\n"); return 2; }
-            int idx = fnp_combos_find(&combos, argv[2]);
-            if (idx < 0) { fnp_eprintf("Không tìm thấy combo '%s'.\n", argv[2]); return 1; }
-            if (fnp_combos_find(&combos, argv[3]) >= 0) {
-                fnp_eprintf("Combo '%s' đã tồn tại.\n", argv[3]);
-                return 1;
+            int rrc = 0;
+            if (argc < 4) { fnp_eprintf("Cách dùng: combo rename <tên_cũ> <tên_mới>\n"); rrc = 2; }
+            else {
+                int idx = fnp_combos_find(&combos, argv[2]);
+                if (idx < 0) { fnp_eprintf("Không tìm thấy combo '%s'.\n", argv[2]); rrc = 1; }
+                else if (fnp_combos_find(&combos, argv[3]) >= 0) {
+                    fnp_eprintf("Combo '%s' đã tồn tại.\n", argv[3]);
+                    rrc = 1;
+                } else {
+                    fnp_strlcpy(combos.items[idx].name, argv[3], sizeof(combos.items[idx].name));
+                    if (!fnp_combos_save(&combos, opts->data_dir, opts->combo_path, err, sizeof(err))) {
+                        fnp_eprintf("[LỖI] %s\n", err);
+                        rrc = 1;
+                    } else {
+                        fnp_printf("Đã đổi tên '%s' -> '%s'.\n", argv[2], argv[3]);
+                    }
+                }
             }
-            fnp_strlcpy(combos.items[idx].name, argv[3], sizeof(combos.items[idx].name));
-            if (!fnp_combos_save(&combos, opts->data_dir, opts->combo_path, err, sizeof(err))) {
-                fnp_eprintf("[LỖI] %s\n", err);
-                return 1;
+            if (opts->emit_kv) {
+                fnp_printf("---FNP_KV---\n");
+                emit_state_kv_connect(opts, &combos);
             }
-            fnp_printf("Đã đổi tên '%s' -> '%s'.\n", argv[2], argv[3]);
-            return 0;
+            return rrc;
         }
     }
 
     // Machine-readable state dump for external UI frontends (always exits 0, reports ok=0/1)
     if (fnp_strcasecmp(cmd, "state-kv") == 0) {
-        ProcMemSession sess;
-        fnp_session_init(&sess);
-        MemBackend mem;
-        PatchState st;
-        fnp_state_init(&st);
-        char err[256] = {0};
-        if (connect_and_sync(opts, &sess, &mem, &st, err, sizeof(err))) {
-            fnp_printf("ok=1\n");
-            fnp_printf("pid=%d\n", sess.pid);
-            fnp_printf("tracer=%d\n", (int)sess.status.tracer_pid);
-            fnp_printf("base=0x%016llX\n", (unsigned long long)sess.il2cpp_base);
-            fnp_printf("active=%u\n", (unsigned int)fnp_state_count_active(&st));
-            fnp_printf("gameplay=%u\n", (unsigned int)fnp_state_count_active_gameplay(&st));
-            for (size_t i = 0; i < FNP_BUILTIN_PRESET_CNT; i++) {
-                const PresetDef *p = &g_builtin_presets[i];
-                fnp_printf("p.%s=%d\n", p->cli_name, fnp_state_matches(&st, p->toggles, p->tiers) ? 1 : 0);
-            }
-            for (size_t i = 0; i < FNP_TOGGLE_COUNT; i++) {
-                fnp_printf("t.%s=%d\n", g_toggles[i].key, st.toggles[i] ? 1 : 0);
-            }
-            for (size_t i = 0; i < FNP_TIER_COUNT; i++) {
-                fnp_printf("r.%s=%u\n", g_tiers[i].key, (unsigned int)st.tiers[i]);
-            }
-            for (size_t i = 0; i < combos.count; i++) {
-                const SavedCombo *c = &combos.items[i];
-                fnp_printf("c.%u=%s|%u|%d\n", (unsigned int)i, c->name,
-                           (unsigned int)fnp_combo_count_items(c),
-                           fnp_state_matches(&st, c->toggles, c->tiers) ? 1 : 0);
-            }
-            fnp_session_close(&sess);
-        } else {
-            fnp_printf("ok=0\n");
-            fnp_printf("err=%s\n", err);
-            for (size_t i = 0; i < combos.count; i++) {
-                const SavedCombo *c = &combos.items[i];
-                fnp_printf("c.%u=%s|%u|0\n", (unsigned int)i, c->name,
-                           (unsigned int)fnp_combo_count_items(c));
-            }
-        }
+        emit_state_kv_connect(opts, &combos);
         return 0;
     }
 
@@ -801,6 +832,10 @@ int fnp_run_command(const CliOptions *opts, int argc, char **argv) {
 
     if (!connect_and_sync(opts, &sess, &mem, &st, err, sizeof(err))) {
         fnp_eprintf("[LỖI] %s\n", err);
+        if (opts->emit_kv) {
+            fnp_printf("---FNP_KV---\n");
+            emit_state_kv_err(err, &combos);
+        }
         return 1;
     }
 
@@ -1039,6 +1074,15 @@ int fnp_run_command(const CliOptions *opts, int argc, char **argv) {
     } else {
         fnp_eprintf("Lệnh không hợp lệ '%s'. Chạy 'help' để xem hướng dẫn.\n", cmd);
         rc = 2;
+    }
+
+    if (opts->emit_kv) {
+        fnp_printf("---FNP_KV---\n");
+        if (fnp_session_recheck_identity(&sess) && fnp_sync_state(&mem, &st, NULL, 0)) {
+            emit_state_kv_live(&sess, &st, &combos);
+        } else {
+            emit_state_kv_err("Không đồng bộ lại được sau khi thực thi.", &combos);
+        }
     }
 
     fnp_session_close(&sess);

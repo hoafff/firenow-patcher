@@ -41,7 +41,7 @@ public final class LauncherActivity extends Activity {
         root.setPadding(pad, pad, pad, pad);
 
         TextView title = new TextView(this);
-        title.setText("FNP Panel v4.6.1");
+        title.setText("FNP Panel v4.6.2");
         title.setTextColor(UiHelper.C_CYAN);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
         title.setTypeface(Typeface.DEFAULT_BOLD);
@@ -108,6 +108,13 @@ public final class LauncherActivity extends Activity {
         } else {
             btnOverlay.setVisibility(android.view.View.GONE);
             UiHelper.setEnabledAlpha(btnStart, !checking);
+            if (OverlayService.isRunning) {
+                Intent svc = new Intent(this, OverlayService.class)
+                    .setAction(OverlayService.ACTION_SHOW_PANEL);
+                startForegroundService(svc);
+                finish();
+                return;
+            }
             boolean autoLaunch = getSharedPreferences("fnp_prefs", MODE_PRIVATE)
                 .getBoolean("root_ready", false);
             if (autoLaunch && !checking) {

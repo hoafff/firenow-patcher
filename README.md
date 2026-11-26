@@ -1,14 +1,14 @@
-# firenow_patcher (v4.6.1-ext1)
+# firenow_patcher (v4.6.2-ext1)
 
 External root memory patcher and independent floating overlay panel for `com.dxx.firenow` (`v5.4.1`, `versionCode 1670`, `arm64-v8a`).
 
 ## Architecture
 
-- **Core binary (`fnp`, `/data/adb/fnp/fnp`)**: Static freestanding AArch64 Linux ELF (~80 KB, direct `svc #0` syscalls, zero `libc` or dynamic linker dependencies).
+- **Core binary (`fnp`, `/data/adb/fnp/fnp`)**: Static freestanding AArch64 Linux ELF (~83 KB, direct `svc #0` syscalls, zero `libc` or dynamic linker dependencies).
   - Reads and patches `libil2cpp.so` `.text` (`r-xp`) via `/proc/<pid>/mem` (`pread64` / `pwrite64`) **without `ptrace`** (`TracerPid` remains `0`) and **without `.so` injection**.
   - Matches exact `cmdline == "com.dxx.firenow"`, skips read-only full-file mmaps, validates dual plaintext anchor signatures (`0x072E5130`, `0x075243E0`) inside executable VMAs, verifies pre-write plausibility against all 87 `STATIC_ORIG` + 2 `LEGACY_ORIG` RVAs, and rolls back batches on mid-batch write errors.
-  - Supports all **34 features** (19 toggles + 15 tiered features), **3 built-in presets** (`safe`, `fast`, `clear`), persistent custom combos (`/data/adb/fnp/combos.cfg`), stealth-first enable ordering, and gameplay-first full restore.
-- **Floating Overlay APK (`overlay_app/`, package `com.local.tileutil`, label `FNP Panel`)**: Independent Android 8–11 overlay UI that delegates all patching to `/data/adb/fnp/fnp` via `su -c` and can be completely closed while keeping patches active.
+  - Supports all **34 features** (19 toggles + 15 tiered features), **3 built-in presets** (`safe`, `fast`, `clear`), persistent custom combos (`/data/adb/fnp/combos.cfg`), single-call `--kv` action+state output, stealth-first enable ordering, and gameplay-first full restore.
+- **Floating Overlay APK (`overlay_app/`, package `com.local.tileutil`, label `FNP Panel`)**: Independent Android 8–11 overlay UI with 2-row fixed tab grid, edge-snapping auto-dim floating bubble, PID-restart quick re-apply, single-`su` `--kv` actions, integrated environment health check (`TracerPid`, Magisk DenyList, HMA) + diagnostics latency log (`diag.log`), and clean full process shutdown while keeping patches active.
 - **Termux 1-tap launcher (`termux/`)**: Optional Termux `login` + `termux.properties` 2-row numeric keypad.
 
 ## Build & Test

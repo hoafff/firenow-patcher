@@ -7,7 +7,7 @@ SDK_DIR="$ROOT_DIR/.sdk"
 BT_DIR="$(echo "$SDK_DIR"/bt/android-*)"
 ANDROID_JAR="$(echo "$SDK_DIR"/p30/android-*/android.jar)"
 OUT_DIR="$ROOT_DIR/build/apk_work"
-FINAL_APK="$ROOT_DIR/build/FNPPanel-v4.6.1.apk"
+FINAL_APK="$ROOT_DIR/build/FNPPanel-v4.6.2.apk"
 KEYSTORE="$APP_DIR/fnp_local.keystore"
 
 AAPT2="$BT_DIR/aapt2"

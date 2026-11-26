@@ -13,16 +13,22 @@ import java.util.concurrent.TimeUnit;
 public final class FnpClient {
 
     public static final String FNP_BIN = "/data/adb/fnp/fnp";
+    private static final String KV_MARKER = "---FNP_KV---";
+    private static final String ENV_DENY_MARKER = "---ENV_DENY---";
+    private static final String ENV_HMA_MARKER = "---ENV_HMA---";
+    private static final String ENV_VERIFY_MARKER = "---ENV_VERIFY---";
 
     public static final class ExecResult {
         public final int exitCode;
         public final String stdout;
         public final String stderr;
+        public final long elapsedMs;
 
-        public ExecResult(int exitCode, String stdout, String stderr) {
+        public ExecResult(int exitCode, String stdout, String stderr, long elapsedMs) {
             this.exitCode = exitCode;
             this.stdout = stdout;
             this.stderr = stderr;
+            this.elapsedMs = elapsedMs;
         }
 
         public String bestMessage() {
@@ -32,6 +38,35 @@ public final class FnpClient {
             if (!out.isEmpty()) return out;
             return "Mã thoát " + exitCode;
         }
+    }
+
+    public static final class ActionResult {
+        public final int exitCode;
+        public final String message;
+        public final String rawActionOutput;
+        public final long elapsedMs;
+        public final StateSnapshot state;
+
+        public ActionResult(int exitCode, String message, String rawActionOutput,
+                            long elapsedMs, StateSnapshot state) {
+            this.exitCode = exitCode;
+            this.message = message;
+            this.rawActionOutput = rawActionOutput;
+            this.elapsedMs = elapsedMs;
+            this.state = state;
+        }
+    }
+
+    public static final class EnvHealth {
+        public boolean checked = false;
+        public boolean denyListOk = false;
+        public boolean hmaFound = false;
+        public boolean hmaGameScopeOk = false;
+        public boolean hmaPanelHiddenOk = false;
+        public boolean verifyOk = false;
+        public String verifyText = "";
+        public long elapsedMs = 0;
+        public StateSnapshot state = new StateSnapshot();
     }
 
     public static final class SavedComboInfo {
@@ -121,6 +156,7 @@ public final class FnpClient {
     }
 
     public static ExecResult runRootShell(String cmd, int timeoutSec) {
+        long t0 = System.nanoTime();
         Process proc = null;
         try {
             ProcessBuilder pb = new ProcessBuilder("su", "-c", cmd);
@@ -135,18 +171,20 @@ public final class FnpClient {
             tErr.start();
 
             boolean done = p.waitFor(timeoutSec, TimeUnit.SECONDS);
+            long ms = (System.nanoTime() - t0) / 1_000_000L;
             if (!done) {
                 p.destroyForcibly();
                 tOut.join(500);
                 tErr.join(500);
-                return new ExecResult(-1, outHolder[0], "Hết thời gian chờ quyền root (timeout).");
+                return new ExecResult(-1, outHolder[0], "Hết thời gian chờ quyền root (timeout).", ms);
             }
             tOut.join(1000);
             tErr.join(1000);
-            return new ExecResult(p.exitValue(), outHolder[0], errHolder[0]);
+            return new ExecResult(p.exitValue(), outHolder[0], errHolder[0], ms);
         } catch (Exception e) {
             if (proc != null) proc.destroyForcibly();
-            return new ExecResult(-1, "", "Lỗi gọi su: " + e.getMessage());
+            long ms = (System.nanoTime() - t0) / 1_000_000L;
+            return new ExecResult(-1, "", "Lỗi gọi su: " + e.getMessage(), ms);
         }
     }
 
@@ -158,10 +196,6 @@ public final class FnpClient {
         return runRootShell(cmd.toString(), timeoutSec);
     }
 
-    public static ExecResult runFnp(String... args) {
-        return runFnp(8, args);
-    }
-
     public static ExecResult checkRootAndBinary() {
         return runRootShell("test -x " + FNP_BIN + " && " + FNP_BIN + " help >/dev/null && echo OK_ROOT", 20);
     }
@@ -170,23 +204,142 @@ public final class FnpClient {
         return runRootShell("am start -n com.dxx.firenow/com.unity3d.player.UnityPlayerActivityOverride", 8);
     }
 
-    public static StateSnapshot fetchState() {
-        StateSnapshot st = new StateSnapshot();
+    public static ExecResult exportDiagLog(String appLogPath) {
+        String cmd = "cp " + shQuote(appLogPath) + " /data/adb/fnp/diag.log && chmod 600 /data/adb/fnp/diag.log && echo OK";
+        return runRootShell(cmd, 8);
+    }
+
+    // Single `su` call: runs `/data/adb/fnp/fnp --kv <args...>` and parses both action output & fresh state!
+    public static ActionResult runFnpWithState(String... args) {
+        String[] fullArgs = new String[args.length + 1];
+        fullArgs[0] = "--kv";
+        System.arraycopy(args, 0, fullArgs, 1, args.length);
+        ExecResult res = runFnp(10, fullArgs);
+
+        String actionOut = res.stdout;
+        String kvBlock = null;
+        int idx = res.stdout.indexOf(KV_MARKER);
+        if (idx >= 0) {
+            actionOut = res.stdout.substring(0, idx).trim();
+            kvBlock = res.stdout.substring(idx + KV_MARKER.length()).trim();
+        }
+
+        StateSnapshot snap;
+        if (kvBlock != null) {
+            snap = parseKvBlock(kvBlock);
+        } else {
+            snap = new StateSnapshot();
+            snap.rootOk = false;
+            snap.gameOk = false;
+            String msg = res.bestMessage();
+            if (msg.isEmpty() || res.exitCode == 13 || res.exitCode == 255) {
+                snap.error = "Chưa có quyền Root (mở Magisk -> Siêu người dùng bật FNP Panel).";
+            } else {
+                snap.error = "Lỗi root/fnp (rc=" + res.exitCode + "): " + msg;
+            }
+        }
+
+        String msg;
+        if (res.exitCode == 0) {
+            msg = actionOut.isEmpty() ? "Hoàn tất." : compactTwoLines(actionOut);
+        } else {
+            String err = res.stderr.trim();
+            msg = !err.isEmpty() ? compactTwoLines(err)
+                : (!actionOut.isEmpty() ? compactTwoLines(actionOut) : snap.error);
+        }
+        return new ActionResult(res.exitCode, msg, actionOut, res.elapsedMs, snap);
+    }
+
+    public static ActionResult fetchStateTimed() {
         ExecResult res = runFnp(8, "state-kv");
         if (res.exitCode != 0) {
+            StateSnapshot st = new StateSnapshot();
             st.rootOk = false;
             st.gameOk = false;
             String msg = res.bestMessage();
             if (msg.isEmpty() || res.exitCode == 13 || res.exitCode == 255) {
-                st.error = "Chưa có quyền Root (hãy mở Magisk -> Siêu người dùng bật FNP Panel).";
+                st.error = "Chưa có quyền Root (mở Magisk -> Siêu người dùng bật FNP Panel).";
             } else {
                 st.error = "Lỗi root/fnp (rc=" + res.exitCode + "): " + msg;
             }
-            return st;
+            return new ActionResult(res.exitCode, st.error, "", res.elapsedMs, st);
+        }
+        StateSnapshot st = parseKvBlock(res.stdout);
+        return new ActionResult(st.gameOk ? 0 : 1, st.gameOk ? "Đã đồng bộ RAM." : st.error,
+            "", res.elapsedMs, st);
+    }
+
+    // Single `su` call checking Magisk DenyList + HMA config + fnp --kv verify!
+    public static EnvHealth checkEnvAndVerify() {
+        EnvHealth eh = new EnvHealth();
+        String cmd =
+            "echo " + ENV_DENY_MARKER + "; "
+            + "magisk --denylist ls 2>/dev/null; "
+            + "echo " + ENV_HMA_MARKER + "; "
+            + "cat /data/misc/hide_my_applist_*/config.json 2>/dev/null; "
+            + "echo ''; echo " + ENV_VERIFY_MARKER + "; "
+            + FNP_BIN + " --kv verify; "
+            + "echo \"VERIFY_RC=$?\"";
+
+        ExecResult res = runRootShell(cmd, 10);
+        eh.elapsedMs = res.elapsedMs;
+        String out = res.stdout;
+
+        String denyPart = extractBetween(out, ENV_DENY_MARKER, ENV_HMA_MARKER);
+        String hmaPart = extractBetween(out, ENV_HMA_MARKER, ENV_VERIFY_MARKER);
+        String verifyAndKv = extractAfter(out, ENV_VERIFY_MARKER);
+
+        eh.denyListOk = denyPart.contains("com.dxx.firenow");
+
+        String hmaTrim = hmaPart.trim();
+        if (!hmaTrim.isEmpty()) {
+            eh.hmaFound = true;
+            // Check scope contains "com.dxx.firenow" after "scope"
+            int scopeIdx = hmaTrim.indexOf("\"scope\"");
+            if (scopeIdx >= 0) {
+                eh.hmaGameScopeOk = hmaTrim.indexOf("\"com.dxx.firenow\"", scopeIdx) >= 0;
+            }
+            // Check HideModTools / templates contains "com.local.tileutil"
+            int tplIdx = hmaTrim.indexOf("\"templates\"");
+            int tplEnd = (scopeIdx > tplIdx && tplIdx >= 0) ? scopeIdx : hmaTrim.length();
+            if (tplIdx >= 0) {
+                String tplSection = hmaTrim.substring(tplIdx, tplEnd);
+                eh.hmaPanelHiddenOk = tplSection.contains("\"com.local.tileutil\"");
+            }
         }
 
+        int kvIdx = verifyAndKv.indexOf(KV_MARKER);
+        String verifyTxt = (kvIdx >= 0) ? verifyAndKv.substring(0, kvIdx).trim() : verifyAndKv.trim();
+        String kvSection = (kvIdx >= 0) ? verifyAndKv.substring(kvIdx + KV_MARKER.length()).trim() : "";
+
+        // Parse VERIFY_RC=0 from end of kvSection
+        int vrc = 1;
+        StringBuilder cleanKv = new StringBuilder();
+        for (String line : kvSection.split("\n")) {
+            if (line.startsWith("VERIFY_RC=")) {
+                vrc = parseIntSafe(line.substring("VERIFY_RC=".length()).trim(), 1);
+            } else {
+                if (cleanKv.length() > 0) cleanKv.append('\n');
+                cleanKv.append(line);
+            }
+        }
+
+        eh.verifyOk = (vrc == 0);
+        eh.verifyText = verifyTxt.isEmpty() ? res.bestMessage() : verifyTxt;
+        if (cleanKv.length() > 0) {
+            eh.state = parseKvBlock(cleanKv.toString());
+        } else {
+            eh.state.rootOk = false;
+            eh.state.error = res.bestMessage();
+        }
+        eh.checked = true;
+        return eh;
+    }
+
+    private static StateSnapshot parseKvBlock(String text) {
+        StateSnapshot st = new StateSnapshot();
         boolean sawOkKey = false;
-        String[] lines = res.stdout.split("\n");
+        String[] lines = text.split("\n");
         for (String raw : lines) {
             int eq = raw.indexOf('=');
             if (eq <= 0) continue;
@@ -214,7 +367,6 @@ public final class FnpClient {
             } else if (k.startsWith("r.")) {
                 st.tiers.put(k.substring(2), parseIntSafe(v, 1));
             } else if (k.startsWith("c.")) {
-                // format: name|count|active (name may not contain | in practice; parse from right)
                 int lastBar = v.lastIndexOf('|');
                 if (lastBar > 0) {
                     int prevBar = v.lastIndexOf('|', lastBar - 1);
@@ -227,13 +379,34 @@ public final class FnpClient {
                 }
             }
         }
-
         if (!sawOkKey) {
             st.rootOk = false;
             st.gameOk = false;
             st.error = "Không nhận được dữ liệu từ " + FNP_BIN + " (kiểm tra quyền Root trong Magisk).";
         }
         return st;
+    }
+
+    private static String extractBetween(String src, String startMarker, String endMarker) {
+        int s = src.indexOf(startMarker);
+        if (s < 0) return "";
+        s += startMarker.length();
+        int e = src.indexOf(endMarker, s);
+        return (e < 0) ? src.substring(s) : src.substring(s, e);
+    }
+
+    private static String extractAfter(String src, String marker) {
+        int s = src.indexOf(marker);
+        return (s < 0) ? "" : src.substring(s + marker.length());
+    }
+
+    private static String compactTwoLines(String s) {
+        int nl = s.indexOf('\n');
+        if (nl > 0) {
+            int nl2 = s.indexOf('\n', nl + 1);
+            if (nl2 > 0) return s.substring(0, nl2);
+        }
+        return s;
     }
 
     private static int parseIntSafe(String s, int def) {

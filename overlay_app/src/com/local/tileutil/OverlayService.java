@@ -7,6 +7,7 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
@@ -14,6 +15,7 @@ import android.graphics.Typeface;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.Process;
 import android.provider.Settings;
 import android.text.TextUtils;
 import android.util.DisplayMetrics;
@@ -30,6 +32,7 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -39,12 +42,16 @@ public final class OverlayService extends Service {
     public static final String ACTION_SHOW_BUBBLE = "com.local.tileutil.SHOW_BUBBLE";
     public static final String ACTION_STOP = "com.local.tileutil.STOP";
 
+    public static volatile boolean isRunning = false;
+
     private static final String CHANNEL_ID = "fnp_overlay_ch";
     private static final int NOTIF_ID = 4610;
+    private static final String PREFS_NAME = "fnp_panel_state";
 
     private WindowManager wm;
     private Handler mainHandler;
     private ExecutorService exec;
+    private DiagLogger diagLog;
 
     private View bubbleView;
     private TextView bubbleLabel;
@@ -56,7 +63,6 @@ public final class OverlayService extends Service {
     private boolean panelAdded = false;
     private boolean panelFocusable = false;
 
-    // Header + status + tabs + body views
     private TextView headerStatusTv;
     private TextView noticeBarTv;
     private LinearLayout confirmBar;
@@ -66,14 +72,30 @@ public final class OverlayService extends Service {
     private TextView inputPromptTv;
     private EditText inputEdit;
     private InputSubmitCallback pendingInputCallback;
-    private LinearLayout tabStrip;
+    private LinearLayout tabGridHost;
     private LinearLayout contentHost;
     private ScrollView contentScroll;
 
     private int activeTab = 0; // 0=Combo, 1..5=GROUPS[0..4], 6=Hệ thống
     private boolean busy = false;
-    private String lastVerifyText = "";
     private FnpClient.StateSnapshot state = new FnpClient.StateSnapshot();
+    private FnpClient.EnvHealth envHealth = new FnpClient.EnvHealth();
+
+    private int knownGamePid = -1;
+    private boolean pidRestartBanner = false;
+    private String lastAppliedKind = "";  // "preset" or "combo"
+    private String lastAppliedKey = "";   // e.g. "safe" or "nomal"
+    private String lastAppliedLabel = ""; // e.g. "PvE An Toàn" or "nomal"
+
+    private final Runnable autoHideNoticeTask = () -> {
+        if (noticeBarTv != null) noticeBarTv.setVisibility(View.GONE);
+    };
+
+    private final Runnable autoDimBubbleTask = () -> {
+        if (bubbleView != null && bubbleAdded) {
+            bubbleView.setAlpha(0.45f);
+        }
+    };
 
     private interface InputSubmitCallback {
         void onSubmit(String text);
@@ -82,9 +104,12 @@ public final class OverlayService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        isRunning = true;
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         mainHandler = new Handler(Looper.getMainLooper());
         exec = Executors.newSingleThreadExecutor();
+        diagLog = new DiagLogger(this);
+        loadLastAppliedPrefs();
         startForegroundNotification();
         buildBubbleView();
         buildPanelView();
@@ -98,7 +123,7 @@ public final class OverlayService extends Service {
             return START_NOT_STICKY;
         }
         if (!Settings.canDrawOverlays(this)) {
-            stopSelf();
+            shutdownCompletely();
             return START_NOT_STICKY;
         }
         if (ACTION_SHOW_PANEL.equals(act)) {
@@ -118,6 +143,11 @@ public final class OverlayService extends Service {
 
     @Override
     public void onDestroy() {
+        isRunning = false;
+        if (mainHandler != null) {
+            mainHandler.removeCallbacks(autoHideNoticeTask);
+            mainHandler.removeCallbacks(autoDimBubbleTask);
+        }
         removeViewSafe(bubbleView, bubbleAdded);
         bubbleAdded = false;
         removeViewSafe(panelRoot, panelAdded);
@@ -133,6 +163,40 @@ public final class OverlayService extends Service {
         return null;
     }
 
+    private void loadLastAppliedPrefs() {
+        SharedPreferences sp = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        knownGamePid = sp.getInt("last_pid", -1);
+        lastAppliedKind = sp.getString("last_kind", "");
+        lastAppliedKey = sp.getString("last_key", "");
+        lastAppliedLabel = sp.getString("last_label", "");
+    }
+
+    private void saveLastApplied(String kind, String key, String label) {
+        lastAppliedKind = kind;
+        lastAppliedKey = key;
+        lastAppliedLabel = label;
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+            .putString("last_kind", kind)
+            .putString("last_key", key)
+            .putString("last_label", label)
+            .apply();
+    }
+
+    private void trackGamePid(FnpClient.StateSnapshot snap) {
+        if (!snap.gameOk || snap.pid <= 0) return;
+        if (knownGamePid > 0 && snap.pid != knownGamePid && snap.activeCount == 0 && !lastAppliedKey.isEmpty()) {
+            pidRestartBanner = true;
+        } else if (snap.activeCount > 0) {
+            pidRestartBanner = false;
+        }
+        if (snap.pid != knownGamePid) {
+            knownGamePid = snap.pid;
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                .putInt("last_pid", snap.pid)
+                .apply();
+        }
+    }
+
     private void removeViewSafe(View v, boolean added) {
         if (added && v != null && wm != null) {
             try {
@@ -143,12 +207,21 @@ public final class OverlayService extends Service {
     }
 
     private void shutdownCompletely() {
+        isRunning = false;
+        if (mainHandler != null) {
+            mainHandler.removeCallbacks(autoHideNoticeTask);
+            mainHandler.removeCallbacks(autoDimBubbleTask);
+        }
         removeViewSafe(bubbleView, bubbleAdded);
         bubbleAdded = false;
         removeViewSafe(panelRoot, panelAdded);
         panelAdded = false;
         stopForeground(true);
         stopSelf();
+        // Exit cached Linux process cleanly so zero background process stays in /proc while playing
+        if (mainHandler != null) {
+            mainHandler.postDelayed(() -> Process.killProcess(Process.myPid()), 150);
+        }
     }
 
     private void startForegroundNotification() {
@@ -170,7 +243,7 @@ public final class OverlayService extends Service {
 
         Notification notif = new Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher)
-            .setContentTitle("FNP Panel")
+            .setContentTitle("FNP Panel v4.6.2")
             .setContentText("Chạm mở bảng điều khiển hoặc thoát hẳn (giữ patch)")
             .setOngoing(true)
             .setContentIntent(piOpen)
@@ -182,18 +255,19 @@ public final class OverlayService extends Service {
     }
 
     // ========================================================================
-    // Floating Bubble
+    // Smart Floating Bubble (Edge-Snap + Auto-Dim)
     // ========================================================================
 
     private void buildBubbleView() {
-        int size = UiHelper.dp(this, 48);
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        int size = UiHelper.dp(this, 46);
         bubbleLabel = new TextView(this);
         bubbleLabel.setText("FNP");
         bubbleLabel.setTextColor(UiHelper.C_CYAN);
         bubbleLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         bubbleLabel.setTypeface(Typeface.DEFAULT_BOLD);
         bubbleLabel.setGravity(Gravity.CENTER);
-        bubbleLabel.setBackground(UiHelper.circleStroke(this, Color.parseColor("#D80F172A"), UiHelper.C_CYAN, 2));
+        bubbleLabel.setBackground(UiHelper.circleStroke(this, Color.parseColor("#DD0F172A"), UiHelper.C_CYAN, 2));
         bubbleView = bubbleLabel;
 
         bubbleParams = new WindowManager.LayoutParams(
@@ -202,11 +276,20 @@ public final class OverlayService extends Service {
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT);
         bubbleParams.gravity = Gravity.TOP | Gravity.START;
-        bubbleParams.x = UiHelper.dp(this, 10);
-        bubbleParams.y = UiHelper.dp(this, 160);
+        // Default right-middle edge (avoids top-left lobby icons and bottom joystick)
+        bubbleParams.x = Math.max(0, dm.widthPixels - size - UiHelper.dp(this, 6));
+        bubbleParams.y = UiHelper.dp(this, 270);
 
-        final int tapSlop = UiHelper.dp(this, 10);
-        bubbleView.setOnTouchListener(new BubbleTouchListener(tapSlop));
+        bubbleView.setOnTouchListener(new BubbleTouchListener(UiHelper.dp(this, 10)));
+    }
+
+    private void wakeBubbleAlpha() {
+        if (bubbleView == null) return;
+        bubbleView.setAlpha(1.0f);
+        mainHandler.removeCallbacks(autoDimBubbleTask);
+        if (bubbleAdded) {
+            mainHandler.postDelayed(autoDimBubbleTask, 3000);
+        }
     }
 
     private final class BubbleTouchListener implements View.OnTouchListener {
@@ -223,6 +306,7 @@ public final class OverlayService extends Service {
         public boolean onTouch(View v, MotionEvent ev) {
             switch (ev.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
+                    wakeBubbleAlpha();
                     startX = bubbleParams.x;
                     startY = bubbleParams.y;
                     downRawX = ev.getRawX();
@@ -246,6 +330,15 @@ public final class OverlayService extends Service {
                 case MotionEvent.ACTION_UP:
                     if (!dragged) {
                         showPanel();
+                    } else {
+                        // Snap cleanly to nearest left/right screen edge
+                        DisplayMetrics dm = getResources().getDisplayMetrics();
+                        int pad = UiHelper.dp(OverlayService.this, 6);
+                        int mid = dm.widthPixels / 2;
+                        bubbleParams.x = (bubbleParams.x + bubbleParams.width / 2 < mid)
+                            ? pad : Math.max(0, dm.widthPixels - bubbleParams.width - pad);
+                        if (bubbleAdded) wm.updateViewLayout(bubbleView, bubbleParams);
+                        wakeBubbleAlpha();
                     }
                     return true;
                 default:
@@ -274,6 +367,7 @@ public final class OverlayService extends Service {
         bubbleLabel.setText(txt);
         bubbleLabel.setTextColor(stroke);
         bubbleLabel.setBackground(UiHelper.circleStroke(this, Color.parseColor("#DD0F172A"), stroke, 2));
+        wakeBubbleAlpha();
     }
 
     private void showBubble() {
@@ -294,13 +388,13 @@ public final class OverlayService extends Service {
     }
 
     // ========================================================================
-    // Expanded Control Panel
+    // Expanded Control Panel (2-row Fixed Tabs + Scroll Preservation)
     // ========================================================================
 
     private void buildPanelView() {
         DisplayMetrics dm = getResources().getDisplayMetrics();
-        int panelW = Math.min(UiHelper.dp(this, 336), dm.widthPixels - UiHelper.dp(this, 16));
-        int panelH = Math.min(UiHelper.dp(this, 500), dm.heightPixels - UiHelper.dp(this, 64));
+        int panelW = Math.min(UiHelper.dp(this, 340), dm.widthPixels - UiHelper.dp(this, 14));
+        int panelH = Math.min(UiHelper.dp(this, 520), dm.heightPixels - UiHelper.dp(this, 56));
 
         panelRoot = new LinearLayout(this);
         panelRoot.setOrientation(LinearLayout.VERTICAL);
@@ -316,7 +410,7 @@ public final class OverlayService extends Service {
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
         TextView titleTv = new TextView(this);
-        titleTv.setText("FNP Panel v4.6.1");
+        titleTv.setText("FNP Panel v4.6.2");
         titleTv.setTextColor(UiHelper.C_CYAN);
         titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         titleTv.setTypeface(Typeface.DEFAULT_BOLD);
@@ -344,20 +438,22 @@ public final class OverlayService extends Service {
         btnExit.setOnClickListener(v -> shutdownCompletely());
         header.addView(btnExit, marginLp(4, 0, 0, 0));
 
-        attachPanelDrag(header);
+        header.setOnTouchListener(new PanelDragListener());
         panelRoot.addView(header, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // 2. Notice banner (collapsible)
+        // 2. Smart notice banner (tap to dismiss, auto-hides green notices)
         noticeBarTv = new TextView(this);
         noticeBarTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         noticeBarTv.setTextColor(UiHelper.C_TEXT_MAIN);
         noticeBarTv.setPadding(UiHelper.dp(this, 10), UiHelper.dp(this, 5), UiHelper.dp(this, 10), UiHelper.dp(this, 5));
         noticeBarTv.setVisibility(View.GONE);
+        noticeBarTv.setClickable(true);
+        noticeBarTv.setOnClickListener(v -> clearNotice());
         panelRoot.addView(noticeBarTv, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // 3. Inline confirm bar (for stealth-off / restore confirmation without WindowManager AlertDialog crashes)
+        // 3. Inline confirm bar
         confirmBar = new LinearLayout(this);
         confirmBar.setOrientation(LinearLayout.VERTICAL);
         confirmBar.setBackgroundColor(UiHelper.C_AMBER_DARK);
@@ -386,7 +482,7 @@ public final class OverlayService extends Service {
         panelRoot.addView(confirmBar, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // 4. Inline text input bar (for saving / renaming custom combos)
+        // 4. Inline text input bar
         inputBar = new LinearLayout(this);
         inputBar.setOrientation(LinearLayout.VERTICAL);
         inputBar.setBackgroundColor(UiHelper.C_BG_HEADER);
@@ -427,14 +523,11 @@ public final class OverlayService extends Service {
         panelRoot.addView(inputBar, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // 5. Horizontal category tab bar
-        HorizontalScrollView tabScroll = new HorizontalScrollView(this);
-        tabScroll.setHorizontalScrollBarEnabled(false);
-        tabScroll.setPadding(UiHelper.dp(this, 6), UiHelper.dp(this, 6), UiHelper.dp(this, 6), UiHelper.dp(this, 4));
-        tabStrip = new LinearLayout(this);
-        tabStrip.setOrientation(LinearLayout.HORIZONTAL);
-        tabScroll.addView(tabStrip);
-        panelRoot.addView(tabScroll, new LinearLayout.LayoutParams(
+        // 5. Fixed 2-row tab grid (all 7 tabs visible with zero horizontal scrolling!)
+        tabGridHost = new LinearLayout(this);
+        tabGridHost.setOrientation(LinearLayout.VERTICAL);
+        tabGridHost.setPadding(UiHelper.dp(this, 8), UiHelper.dp(this, 6), UiHelper.dp(this, 8), UiHelper.dp(this, 4));
+        panelRoot.addView(tabGridHost, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         // 6. Scrollable content host
@@ -454,40 +547,39 @@ public final class OverlayService extends Service {
             PixelFormat.TRANSLUCENT);
         panelParams.gravity = Gravity.TOP | Gravity.START;
         panelParams.x = Math.max(0, (dm.widthPixels - panelW) / 2);
-        panelParams.y = UiHelper.dp(this, 48);
+        panelParams.y = UiHelper.dp(this, 42);
     }
 
-    private void attachPanelDrag(View handle) {
-        handle.setOnTouchListener(new View.OnTouchListener() {
-            private int startX, startY;
-            private float downRawX, downRawY;
+    private final class PanelDragListener implements View.OnTouchListener {
+        private int startX, startY;
+        private float downRawX, downRawY;
 
-            @Override
-            public boolean onTouch(View v, MotionEvent ev) {
-                switch (ev.getActionMasked()) {
-                    case MotionEvent.ACTION_DOWN:
-                        startX = panelParams.x;
-                        startY = panelParams.y;
-                        downRawX = ev.getRawX();
-                        downRawY = ev.getRawY();
-                        return true;
-                    case MotionEvent.ACTION_MOVE:
-                        DisplayMetrics dm = getResources().getDisplayMetrics();
-                        panelParams.x = clamp(startX + Math.round(ev.getRawX() - downRawX),
-                            0, Math.max(0, dm.widthPixels - panelParams.width));
-                        panelParams.y = clamp(startY + Math.round(ev.getRawY() - downRawY),
-                            UiHelper.dp(OverlayService.this, 20),
-                            Math.max(0, dm.heightPixels - panelParams.height));
-                        if (panelAdded) wm.updateViewLayout(panelRoot, panelParams);
-                        return true;
-                    default:
-                        return false;
-                }
+        @Override
+        public boolean onTouch(View v, MotionEvent ev) {
+            switch (ev.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    startX = panelParams.x;
+                    startY = panelParams.y;
+                    downRawX = ev.getRawX();
+                    downRawY = ev.getRawY();
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    DisplayMetrics dm = getResources().getDisplayMetrics();
+                    panelParams.x = clamp(startX + Math.round(ev.getRawX() - downRawX),
+                        0, Math.max(0, dm.widthPixels - panelParams.width));
+                    panelParams.y = clamp(startY + Math.round(ev.getRawY() - downRawY),
+                        UiHelper.dp(OverlayService.this, 20),
+                        Math.max(0, dm.heightPixels - panelParams.height));
+                    if (panelAdded) wm.updateViewLayout(panelRoot, panelParams);
+                    return true;
+                default:
+                    return false;
             }
-        });
+        }
     }
 
     private void showPanel() {
+        mainHandler.removeCallbacks(autoDimBubbleTask);
         if (bubbleAdded) {
             removeViewSafe(bubbleView, true);
             bubbleAdded = false;
@@ -500,7 +592,7 @@ public final class OverlayService extends Service {
             } catch (Exception ignored) {
             }
         }
-        renderPanel();
+        renderPanel(false);
         refreshStateAsync(null);
     }
 
@@ -513,8 +605,8 @@ public final class OverlayService extends Service {
             if (bubbleAdded) wm.updateViewLayout(bubbleView, bubbleParams);
         }
         if (panelParams != null) {
-            panelParams.width = Math.min(UiHelper.dp(this, 336), dm.widthPixels - UiHelper.dp(this, 16));
-            panelParams.height = Math.min(UiHelper.dp(this, 500), dm.heightPixels - UiHelper.dp(this, 56));
+            panelParams.width = Math.min(UiHelper.dp(this, 340), dm.widthPixels - UiHelper.dp(this, 14));
+            panelParams.height = Math.min(UiHelper.dp(this, 520), dm.heightPixels - UiHelper.dp(this, 56));
             panelParams.x = clamp(panelParams.x, 0, Math.max(0, dm.widthPixels - panelParams.width));
             panelParams.y = clamp(panelParams.y, UiHelper.dp(this, 20),
                 Math.max(0, dm.heightPixels - panelParams.height));
@@ -539,7 +631,13 @@ public final class OverlayService extends Service {
         }
     }
 
-    private void showNotice(String text, int bgColor) {
+    private void clearNotice() {
+        mainHandler.removeCallbacks(autoHideNoticeTask);
+        if (noticeBarTv != null) noticeBarTv.setVisibility(View.GONE);
+    }
+
+    private void showNotice(String text, int bgColor, boolean autoFade) {
+        mainHandler.removeCallbacks(autoHideNoticeTask);
         if (text == null || text.trim().isEmpty()) {
             noticeBarTv.setVisibility(View.GONE);
             return;
@@ -547,6 +645,9 @@ public final class OverlayService extends Service {
         noticeBarTv.setText(text.trim());
         noticeBarTv.setBackgroundColor(bgColor);
         noticeBarTv.setVisibility(View.VISIBLE);
+        if (autoFade) {
+            mainHandler.postDelayed(autoHideNoticeTask, 3500);
+        }
     }
 
     private void showConfirmBar(String msg, Runnable onConfirm) {
@@ -587,7 +688,7 @@ public final class OverlayService extends Service {
     }
 
     // ========================================================================
-    // Async FNP Execution
+    // Single-su Async FNP Execution + Diagnostics Logging
     // ========================================================================
 
     private void refreshStateAsync(String okToast) {
@@ -595,66 +696,77 @@ public final class OverlayService extends Service {
         busy = true;
         headerStatusTv.setText("Đang đồng bộ RAM...");
         exec.execute(() -> {
-            FnpClient.StateSnapshot snap = FnpClient.fetchState();
+            FnpClient.ActionResult res = FnpClient.fetchStateTimed();
+            FnpClient.StateSnapshot snap = res.state;
+            diagLog.record("sync", res.exitCode, res.elapsedMs, snap.pid, snap.tracerPid,
+                snap.gameOk ? ("active=" + snap.activeCount) : snap.error);
             mainHandler.post(() -> {
                 busy = false;
                 state = snap;
-                if (!snap.rootOk || !snap.gameOk) {
-                    showNotice(snap.error, UiHelper.C_RED_DARK);
+                trackGamePid(snap);
+                if (!snap.rootOk) {
+                    showNotice(snap.error, UiHelper.C_RED_DARK, false);
+                } else if (!snap.gameOk) {
+                    // Disconnected card inside tab already shows the message + Launch button
+                    clearNotice();
                 } else if (okToast != null) {
-                    showNotice(okToast, UiHelper.C_GREEN_DARK);
+                    showNotice(okToast + " (" + res.elapsedMs + "ms)", UiHelper.C_GREEN_DARK, true);
+                } else {
+                    clearNotice();
                 }
                 updateBubbleVisual();
-                if (panelAdded) renderPanel();
+                if (panelAdded) renderPanel(true);
             });
         });
     }
 
-    private void runFnpActionAsync(String busyMsg, String... args) {
+    private void runFnpActionAsync(String logTag, String busyMsg, String... args) {
         if (busy) return;
         busy = true;
         hideConfirmBar();
-        showNotice(busyMsg, UiHelper.C_CYAN_DARK);
+        showNotice(busyMsg, UiHelper.C_CYAN_DARK, false);
         exec.execute(() -> {
-            FnpClient.ExecResult res = FnpClient.runFnp(args);
-            FnpClient.StateSnapshot snap = FnpClient.fetchState();
+            FnpClient.ActionResult res = FnpClient.runFnpWithState(args);
+            FnpClient.StateSnapshot snap = res.state;
+            diagLog.record(logTag, res.exitCode, res.elapsedMs, snap.pid, snap.tracerPid, res.message);
             mainHandler.post(() -> {
                 busy = false;
                 state = snap;
+                trackGamePid(snap);
                 if (res.exitCode == 0) {
-                    String msg = res.stdout.trim();
-                    if (msg.isEmpty()) msg = "Hoàn tất.";
-                    // Keep first 2 lines for compact banner
-                    int nl = msg.indexOf('\n');
-                    if (nl > 0) {
-                        int nl2 = msg.indexOf('\n', nl + 1);
-                        if (nl2 > 0) msg = msg.substring(0, nl2);
-                    }
-                    showNotice(msg, UiHelper.C_GREEN_DARK);
+                    showNotice(res.message + " (" + res.elapsedMs + "ms)", UiHelper.C_GREEN_DARK, true);
                 } else {
-                    showNotice(res.bestMessage(), UiHelper.C_RED_DARK);
+                    showNotice(res.message, UiHelper.C_RED_DARK, false);
                 }
                 updateBubbleVisual();
-                if (panelAdded) renderPanel();
+                if (panelAdded) renderPanel(true);
             });
         });
     }
 
-    private void runVerifyAsync() {
+    private void runEnvHealthAndVerifyAsync() {
         if (busy) return;
         busy = true;
-        showNotice("Đang kiểm tra 2 neo + 89 RVA...", UiHelper.C_CYAN_DARK);
+        showNotice("Đang kiểm tra 89 RVA + DenyList + HMA...", UiHelper.C_CYAN_DARK, false);
         exec.execute(() -> {
-            FnpClient.ExecResult res = FnpClient.runFnp("verify");
-            FnpClient.StateSnapshot snap = FnpClient.fetchState();
+            FnpClient.EnvHealth eh = FnpClient.checkEnvAndVerify();
+            String summary = "89RVA=" + (eh.verifyOk ? "OK" : "WARN")
+                + " Deny=" + (eh.denyListOk ? "OK" : "NO")
+                + " HMA=" + ((eh.hmaGameScopeOk && eh.hmaPanelHiddenOk) ? "OK" : "NO");
+            diagLog.record("env+verify", eh.verifyOk ? 0 : 1, eh.elapsedMs,
+                eh.state.pid, eh.state.tracerPid, summary);
             mainHandler.post(() -> {
                 busy = false;
-                state = snap;
-                lastVerifyText = res.stdout.trim().isEmpty() ? res.bestMessage() : res.stdout.trim();
-                showNotice(res.exitCode == 0 ? "Verify 89 RVA: OK (TracerPid=0)" : "Verify phát hiện cảnh báo!",
-                    res.exitCode == 0 ? UiHelper.C_GREEN_DARK : UiHelper.C_AMBER_DARK);
+                envHealth = eh;
+                state = eh.state;
+                trackGamePid(eh.state);
+                boolean allClean = eh.verifyOk && eh.denyListOk && eh.hmaGameScopeOk && eh.hmaPanelHiddenOk;
+                showNotice(
+                    (allClean ? "Toàn vẹn OK" : "Có mục cần kiểm tra") + " (" + eh.elapsedMs + "ms)",
+                    allClean ? UiHelper.C_GREEN_DARK : UiHelper.C_AMBER_DARK,
+                    true);
                 updateBubbleVisual();
-                if (panelAdded) renderPanel();
+                if (panelAdded) renderPanel(true);
             });
         });
     }
@@ -662,21 +774,25 @@ public final class OverlayService extends Service {
     private void runLaunchGameAsync() {
         if (busy) return;
         busy = true;
-        showNotice("Đang mở com.dxx.firenow (chờ 6 giây)...", UiHelper.C_CYAN_DARK);
+        showNotice("Đang mở com.dxx.firenow (chờ 6 giây)...", UiHelper.C_CYAN_DARK, false);
         exec.execute(() -> {
             FnpClient.launchGame();
             try { Thread.sleep(6000); } catch (InterruptedException ignored) {}
-            FnpClient.StateSnapshot snap = FnpClient.fetchState();
+            FnpClient.ActionResult res = FnpClient.fetchStateTimed();
+            FnpClient.StateSnapshot snap = res.state;
+            diagLog.record("launch", res.exitCode, res.elapsedMs, snap.pid, snap.tracerPid,
+                snap.gameOk ? "connected" : snap.error);
             mainHandler.post(() -> {
                 busy = false;
                 state = snap;
+                trackGamePid(snap);
                 if (snap.gameOk) {
-                    showNotice("Đã kết nối game PID " + snap.pid, UiHelper.C_GREEN_DARK);
+                    showNotice("Đã kết nối game PID " + snap.pid, UiHelper.C_GREEN_DARK, true);
                 } else {
-                    showNotice(snap.error, UiHelper.C_RED_DARK);
+                    showNotice(snap.error, UiHelper.C_RED_DARK, false);
                 }
                 updateBubbleVisual();
-                if (panelAdded) renderPanel();
+                if (panelAdded) renderPanel(true);
             });
         });
     }
@@ -684,25 +800,48 @@ public final class OverlayService extends Service {
     private void runRestoreAndExitAsync() {
         if (busy) return;
         busy = true;
-        showNotice("Đang khôi phục sạch 89 RVA trước khi thoát...", UiHelper.C_CYAN_DARK);
+        showNotice("Đang khôi phục sạch 89 RVA trước khi thoát...", UiHelper.C_CYAN_DARK, false);
         exec.execute(() -> {
-            FnpClient.ExecResult res = FnpClient.runFnp("restore");
+            FnpClient.ActionResult res = FnpClient.runFnpWithState("restore");
+            diagLog.record("restore+exit", res.exitCode, res.elapsedMs,
+                res.state.pid, res.state.tracerPid, res.message);
             mainHandler.post(() -> {
                 busy = false;
                 if (res.exitCode == 0) {
                     shutdownCompletely();
                 } else {
-                    showNotice("Khôi phục lỗi: " + res.bestMessage(), UiHelper.C_RED_DARK);
+                    state = res.state;
+                    showNotice("Khôi phục lỗi: " + res.message, UiHelper.C_RED_DARK, false);
+                    if (panelAdded) renderPanel(true);
+                }
+            });
+        });
+    }
+
+    private void runExportLogAsync() {
+        if (busy) return;
+        busy = true;
+        String srcPath = diagLog.getLogFilePath();
+        exec.execute(() -> {
+            FnpClient.ExecResult res = FnpClient.exportDiagLog(srcPath);
+            mainHandler.post(() -> {
+                busy = false;
+                if (res.exitCode == 0) {
+                    showNotice("Đã xuất log ra /data/adb/fnp/diag.log", UiHelper.C_GREEN_DARK, true);
+                } else {
+                    showNotice("Xuất log lỗi: " + res.bestMessage(), UiHelper.C_RED_DARK, false);
                 }
             });
         });
     }
 
     // ========================================================================
-    // Panel Rendering
+    // Panel Rendering (Scroll-Preserving)
     // ========================================================================
 
-    private void renderPanel() {
+    private void renderPanel(boolean preserveScroll) {
+        final int savedScrollY = preserveScroll ? contentScroll.getScrollY() : 0;
+
         if (state.gameOk) {
             String tpStr = (state.tracerPid == 0) ? "TP=0" : ("TP=" + state.tracerPid + "!");
             headerStatusTv.setText("PID " + state.pid + " | " + tpStr + " | "
@@ -714,7 +853,7 @@ public final class OverlayService extends Service {
             headerStatusTv.setTextColor(UiHelper.C_RED);
         }
 
-        renderTabs();
+        renderTwoRowTabs();
         contentHost.removeAllViews();
 
         if (!state.gameOk && activeTab != 6) {
@@ -728,34 +867,55 @@ public final class OverlayService extends Service {
         } else {
             renderSystemTab();
         }
+
+        contentScroll.post(() -> contentScroll.scrollTo(0, savedScrollY));
     }
 
-    private void renderTabs() {
-        tabStrip.removeAllViews();
+    private void renderTwoRowTabs() {
+        tabGridHost.removeAllViews();
         String[] labels = new String[7];
         labels[0] = "Combo";
         for (int i = 0; i < PatchCatalog.GROUPS.length; i++) {
             PatchCatalog.GroupDef g = PatchCatalog.GROUPS[i];
             int n = state.countGroupActive(g);
-            labels[i + 1] = n > 0 ? (g.tabTitle + " (" + n + ")") : g.tabTitle;
+            labels[i + 1] = n > 0 ? (g.tabTitle + "(" + n + ")") : g.tabTitle;
         }
         labels[6] = "Hệ thống";
 
-        for (int i = 0; i < labels.length; i++) {
-            final int idx = i;
+        // Row 1: indices 0, 1, 2, 3 (Combo, Ẩn, Chiến đấu, Vũ khí)
+        LinearLayout row1 = makeTabRow(labels, 0, 4);
+        // Row 2: indices 4, 5, 6 (Sinh tồn, Farm, Hệ thống)
+        LinearLayout row2 = makeTabRow(labels, 4, 3);
+        LinearLayout.LayoutParams r2lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        r2lp.topMargin = UiHelper.dp(this, 4);
+
+        tabGridHost.addView(row1);
+        tabGridHost.addView(row2, r2lp);
+    }
+
+    private LinearLayout makeTabRow(String[] labels, int startIdx, int count) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        for (int k = 0; k < count; k++) {
+            final int idx = startIdx + k;
             boolean sel = (idx == activeTab);
             int bg = sel ? UiHelper.C_CYAN_DARK : UiHelper.C_BG_CARD;
             int fg = sel ? UiHelper.C_TEXT_MAIN : UiHelper.C_TEXT_SUB;
-            TextView tv = UiHelper.pillButton(this, labels[i], bg, fg, 10, 6, 11.5f);
+            TextView tv = UiHelper.pillButton(this, labels[idx], bg, fg, 4, 6, 11f);
+            tv.setSingleLine(true);
+            tv.setEllipsize(TextUtils.TruncateAt.END);
             tv.setOnClickListener(v -> {
                 if (activeTab != idx) {
                     activeTab = idx;
-                    contentScroll.scrollTo(0, 0);
-                    renderPanel();
+                    renderPanel(false);
                 }
             });
-            tabStrip.addView(tv, marginLp(i == 0 ? 0 : 5, 0, 0, 0));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (k > 0) lp.leftMargin = UiHelper.dp(this, 4);
+            row.addView(tv, lp);
         }
+        return row;
     }
 
     private void addDisconnectedCard() {
@@ -780,6 +940,57 @@ public final class OverlayService extends Service {
     }
 
     private void renderComboTab() {
+        // 1. New game session (PID changed) quick re-apply card
+        if (pidRestartBanner && state.gameOk && !lastAppliedKey.isEmpty()) {
+            LinearLayout card = makeCard(UiHelper.C_BG_CARD_ON, UiHelper.C_CYAN);
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            TextView tv = new TextView(this);
+            tv.setText("Phiên game mới (PID " + state.pid + "). Áp lại nhanh:");
+            tv.setTextColor(UiHelper.C_TEXT_MAIN);
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            row.addView(tv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            TextView btnReapply = UiHelper.pillButton(this, lastAppliedLabel,
+                UiHelper.C_CYAN_DARK, UiHelper.C_TEXT_MAIN, 10, 6, 11);
+            btnReapply.setOnClickListener(v -> {
+                pidRestartBanner = false;
+                if ("preset".equals(lastAppliedKind)) {
+                    runFnpActionAsync("preset:" + lastAppliedKey, "Áp lại " + lastAppliedLabel + "...",
+                        "preset", lastAppliedKey);
+                } else {
+                    runFnpActionAsync("combo:" + lastAppliedKey, "Áp lại " + lastAppliedLabel + "...",
+                        "combo", "apply", lastAppliedKey);
+                }
+            });
+            row.addView(btnReapply, marginLp(6, 0, 0, 0));
+            card.addView(row);
+            contentHost.addView(card, cardLp());
+        }
+
+        // 2. Quick-action 2-button bar (Off Gameplay keeping Stealth | Restore All)
+        if (state.gameOk && state.activeCount > 0) {
+            LinearLayout qRow = new LinearLayout(this);
+            qRow.setOrientation(LinearLayout.HORIZONTAL);
+            TextView bOffGp = UiHelper.pillButton(this,
+                "Tắt Gameplay giữ Ẩn (" + state.gameplayCount + ")",
+                UiHelper.C_AMBER_DARK, UiHelper.C_TEXT_MAIN, 8, 7, 11);
+            bOffGp.setOnClickListener(v -> runFnpActionAsync("off-gameplay", "Đang tắt gameplay...", "off-gameplay"));
+
+            TextView bRestore = UiHelper.pillButton(this, "Khôi phục gốc",
+                UiHelper.C_RED_DARK, UiHelper.C_TEXT_MAIN, 10, 7, 11);
+            bRestore.setOnClickListener(v -> showConfirmBar("Khôi phục sạch toàn bộ 89 RVA về gốc?",
+                () -> runFnpActionAsync("restore", "Đang khôi phục 89 RVA...", "restore")));
+
+            LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f);
+            LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f);
+            lp2.leftMargin = UiHelper.dp(this, 6);
+            qRow.addView(bOffGp, lp1);
+            qRow.addView(bRestore, lp2);
+            contentHost.addView(qRow, cardLp());
+        }
+
         addSectionTitle("Combo mẫu (tự bật Ẩn trước khi bật gameplay)");
         for (PatchCatalog.PresetInfo p : PatchCatalog.PRESETS) {
             boolean active = state.isPresetActive(p.key);
@@ -808,22 +1019,29 @@ public final class OverlayService extends Service {
 
             TextView btn = UiHelper.pillButton(this, active ? "Áp lại" : "Bật",
                 active ? UiHelper.C_GREEN_DARK : UiHelper.C_CYAN_DARK, UiHelper.C_TEXT_MAIN, 12, 6, 11.5f);
-            btn.setOnClickListener(v -> runFnpActionAsync("Đang áp dụng " + p.title + "...", "preset", p.key));
+            btn.setOnClickListener(v -> {
+                saveLastApplied("preset", p.key, p.title);
+                runFnpActionAsync("preset:" + p.key, "Đang áp dụng " + p.title + "...", "preset", p.key);
+            });
             row.addView(btn, marginLp(8, 0, 0, 0));
 
             card.addView(row);
             contentHost.addView(card, cardLp());
         }
 
-        // Save current state as custom combo
+        // Save current state as custom combo (guarded against 0 active items)
         addSectionTitle("Combo cá nhân (" + state.combos.size() + " đã lưu)");
         TextView btnSaveNew = UiHelper.pillButton(this,
             "+ Lưu trạng thái hiện tại thành Combo (" + state.activeCount + " mục)",
-            UiHelper.C_BG_PILL, UiHelper.C_CYAN, 12, 8, 12);
+            UiHelper.C_BG_PILL, state.activeCount > 0 ? UiHelper.C_CYAN : UiHelper.C_TEXT_SUB, 12, 8, 12);
         btnSaveNew.setOnClickListener(v -> {
+            if (state.activeCount <= 0) {
+                showNotice("Chưa bật tính năng nào để lưu thành Combo.", UiHelper.C_AMBER_DARK, true);
+                return;
+            }
             String defName = "Combo " + (state.combos.size() + 1);
             showInlineInput("Nhập tên combo muốn lưu:", defName, name ->
-                runFnpActionAsync("Đang lưu combo '" + name + "'...", "combo", "save", name));
+                runFnpActionAsync("combo-save:" + name, "Đang lưu combo '" + name + "'...", "combo", "save", name));
         });
         contentHost.addView(btnSaveNew, cardLp());
 
@@ -842,18 +1060,27 @@ public final class OverlayService extends Service {
             btns.setPadding(0, UiHelper.dp(this, 6), 0, 0);
 
             TextView bApply = UiHelper.pillButton(this, "Áp dụng", UiHelper.C_CYAN_DARK, UiHelper.C_TEXT_MAIN, 10, 5, 11);
-            bApply.setOnClickListener(v -> runFnpActionAsync("Áp combo '" + c.name + "'...", "combo", "apply", c.name));
+            bApply.setOnClickListener(v -> {
+                saveLastApplied("combo", c.name, c.name);
+                runFnpActionAsync("combo:" + c.name, "Áp combo '" + c.name + "'...", "combo", "apply", c.name);
+            });
 
             TextView bOver = UiHelper.pillButton(this, "Ghi đè", UiHelper.C_BG_PILL, UiHelper.C_TEXT_MAIN, 9, 5, 11);
-            bOver.setOnClickListener(v -> runFnpActionAsync("Ghi đè combo '" + c.name + "'...", "combo", "save", c.name));
+            bOver.setOnClickListener(v -> {
+                if (state.activeCount <= 0) {
+                    showNotice("Không ghi đè combo bằng trạng thái 0 mục.", UiHelper.C_AMBER_DARK, true);
+                    return;
+                }
+                runFnpActionAsync("combo-save:" + c.name, "Ghi đè combo '" + c.name + "'...", "combo", "save", c.name);
+            });
 
             TextView bRen = UiHelper.pillButton(this, "Đổi tên", UiHelper.C_BG_PILL, UiHelper.C_TEXT_MAIN, 9, 5, 11);
             bRen.setOnClickListener(v -> showInlineInput("Đổi tên '" + c.name + "' thành:", c.name, newName ->
-                runFnpActionAsync("Đổi tên combo...", "combo", "rename", c.name, newName)));
+                runFnpActionAsync("combo-ren", "Đổi tên combo...", "combo", "rename", c.name, newName)));
 
             TextView bDel = UiHelper.pillButton(this, "Xóa", UiHelper.C_RED_DARK, UiHelper.C_TEXT_MAIN, 9, 5, 11);
             bDel.setOnClickListener(v -> showConfirmBar("Xóa combo \"" + c.name + "\"?", () ->
-                runFnpActionAsync("Đang xóa combo...", "combo", "delete", c.name)));
+                runFnpActionAsync("combo-del:" + c.name, "Đang xóa combo...", "combo", "delete", c.name)));
 
             btns.addView(bApply);
             btns.addView(bOver, marginLp(5, 0, 0, 0));
@@ -884,9 +1111,9 @@ public final class OverlayService extends Service {
             btnOff.setOnClickListener(v -> {
                 if (g.isStealth && state.gameplayCount > 0) {
                     showConfirmBar("Vẫn còn " + state.gameplayCount + " mục gameplay đang BẬT. Chắc chắn muốn tắt toàn bộ nhóm Ẩn?",
-                        () -> runFnpActionAsync("Đang tắt nhóm Ẩn...", "--force", "off-group", g.id));
+                        () -> runFnpActionAsync("off-group:stealth", "Đang tắt nhóm Ẩn...", "--force", "off-group", g.id));
                 } else {
-                    runFnpActionAsync("Đang tắt nhóm " + g.tabTitle + "...", "off-group", g.id);
+                    runFnpActionAsync("off-group:" + g.id, "Đang tắt nhóm " + g.tabTitle + "...", "off-group", g.id);
                 }
             });
             topRow.addView(btnOff);
@@ -925,12 +1152,12 @@ public final class OverlayService extends Service {
             if (on) {
                 if ("stealth".equals(td.key) && state.gameplayCount > 0) {
                     showConfirmBar("Vẫn còn " + state.gameplayCount + " mục gameplay đang BẬT. Chắc chắn tắt Ẩn 28 lõi?",
-                        () -> runFnpActionAsync("Đang tắt Ẩn 28 lõi...", "--force", "off", "stealth"));
+                        () -> runFnpActionAsync("off:stealth", "Đang tắt Ẩn 28 lõi...", "--force", "off", "stealth"));
                 } else {
-                    runFnpActionAsync("Đang tắt " + td.key + "...", "off", td.key);
+                    runFnpActionAsync("off:" + td.key, "Đang tắt " + td.key + "...", "off", td.key);
                 }
             } else {
-                runFnpActionAsync("Đang bật " + td.key + "...", "on", td.key);
+                runFnpActionAsync("on:" + td.key, "Đang bật " + td.key + "...", "on", td.key);
             }
         };
         sw.setOnClickListener(click);
@@ -968,7 +1195,8 @@ public final class OverlayService extends Service {
             TextView pill = UiHelper.pillButton(this, lv.badge, bg, fg, 10, 5, 11);
             pill.setOnClickListener(v -> {
                 if (lv.levelIndex == curLvl) return;
-                runFnpActionAsync("Chuyển " + rd.key + " -> " + lv.badge + "...", "tier", rd.key, lv.cliArg);
+                runFnpActionAsync("tier:" + rd.key + "=" + lv.cliArg,
+                    "Chuyển " + rd.key + " -> " + lv.badge + "...", "tier", rd.key, lv.cliArg);
             });
             pills.addView(pill, marginLp(i == 0 ? 0 : 5, 0, 0, 0));
         }
@@ -998,19 +1226,51 @@ public final class OverlayService extends Service {
         infoCard.addView(infoTv);
         contentHost.addView(infoCard, cardLp());
 
-        // 2. Quick action buttons
-        addFullButton("Kiểm tra toàn vẹn Verify 89 RVA", UiHelper.C_CYAN_DARK, v -> runVerifyAsync());
+        // 2. Anti-ban & integrity check button + live badges
+        addFullButton("Kiểm tra toàn diện (Verify 89 RVA + DenyList + HMA)",
+            UiHelper.C_CYAN_DARK, v -> runEnvHealthAndVerifyAsync());
+
+        if (envHealth.checked) {
+            LinearLayout hCard = makeCard(UiHelper.C_BG_CARD, UiHelper.C_CYAN);
+            LinearLayout badgeRow = new LinearLayout(this);
+            badgeRow.setOrientation(LinearLayout.HORIZONTAL);
+            addHealthBadge(badgeRow, "TP=0", state.gameOk && state.tracerPid == 0, false);
+            addHealthBadge(badgeRow, "DenyList", envHealth.denyListOk, true);
+            addHealthBadge(badgeRow, "HMA Game", envHealth.hmaGameScopeOk, true);
+            addHealthBadge(badgeRow, "HMA Panel", envHealth.hmaPanelHiddenOk, true);
+            hCard.addView(badgeRow);
+
+            if (!envHealth.hmaGameScopeOk || !envHealth.hmaPanelHiddenOk) {
+                TextView hint = new TextView(this);
+                hint.setText("Gợi ý: Mở HMA -> Cài đặt -> Nhập /sdcard/Download/hma_config.json để ẩn FNP Panel khỏi game.");
+                hint.setTextColor(UiHelper.C_AMBER);
+                hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+                hint.setPadding(0, UiHelper.dp(this, 6), 0, 0);
+                hCard.addView(hint);
+            }
+
+            if (!envHealth.verifyText.isEmpty()) {
+                TextView vTv = new TextView(this);
+                vTv.setText(envHealth.verifyText);
+                vTv.setTextColor(UiHelper.C_TEXT_MAIN);
+                vTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+                vTv.setTypeface(Typeface.MONOSPACE);
+                vTv.setPadding(0, UiHelper.dp(this, 6), 0, 0);
+                hCard.addView(vTv);
+            }
+            contentHost.addView(hCard, cardLp());
+        }
 
         if (!state.gameOk) {
             addFullButton("Mở game com.dxx.firenow", UiHelper.C_BG_PILL, v -> runLaunchGameAsync());
         }
 
         addFullButton("Tắt hết Gameplay — Giữ nguyên Ẩn dấu vết (" + state.gameplayCount + " mục)",
-            UiHelper.C_AMBER_DARK, v -> runFnpActionAsync("Đang tắt hết gameplay...", "off-gameplay"));
+            UiHelper.C_AMBER_DARK, v -> runFnpActionAsync("off-gameplay", "Đang tắt hết gameplay...", "off-gameplay"));
 
         addFullButton("Khôi phục toàn bộ 89 RVA về gốc (Gameplay → Stealth)",
             UiHelper.C_RED_DARK, v -> showConfirmBar("Khôi phục sạch toàn bộ 89 RVA về mặc định?",
-                () -> runFnpActionAsync("Đang khôi phục toàn bộ 89 RVA...", "restore")));
+                () -> runFnpActionAsync("restore", "Đang khôi phục toàn bộ 89 RVA...", "restore")));
 
         addFullButton("Thoát hẳn Overlay (GIỮ patch đang bật — 0 chạy nền)",
             UiHelper.C_GREEN_DARK, v -> shutdownCompletely());
@@ -1050,18 +1310,52 @@ public final class OverlayService extends Service {
             contentHost.addView(listCard, cardLp());
         }
 
-        // 4. Last verify report
-        if (!lastVerifyText.isEmpty()) {
-            addSectionTitle("Kết quả Verify gần nhất");
-            LinearLayout vCard = makeCard(UiHelper.C_BG_CARD, UiHelper.C_CYAN);
-            TextView tv = new TextView(this);
-            tv.setText(lastVerifyText);
-            tv.setTextColor(UiHelper.C_TEXT_MAIN);
-            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-            tv.setTypeface(Typeface.MONOSPACE);
-            vCard.addView(tv);
-            contentHost.addView(vCard, cardLp());
+        // 4. Diagnostics operation log viewer
+        addSectionTitle("Log thao tác & Độ trễ (" + diagLog.count() + " gần nhất)");
+        LinearLayout logCard = makeCard(UiHelper.C_BG_CARD, UiHelper.C_BORDER);
+        List<String> recent = diagLog.getRecent(12);
+        TextView logTv = new TextView(this);
+        if (recent.isEmpty()) {
+            logTv.setText("Chưa có log thao tác nào.");
+        } else {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < recent.size(); i++) {
+                if (i > 0) sb.append('\n');
+                sb.append(recent.get(i));
+            }
+            logTv.setText(sb.toString());
         }
+        logTv.setTextColor(UiHelper.C_TEXT_SUB);
+        logTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
+        logTv.setTypeface(Typeface.MONOSPACE);
+        logCard.addView(logTv);
+
+        LinearLayout logBtns = new LinearLayout(this);
+        logBtns.setOrientation(LinearLayout.HORIZONTAL);
+        logBtns.setPadding(0, UiHelper.dp(this, 6), 0, 0);
+        TextView bExport = UiHelper.pillButton(this, "Xuất /data/adb/fnp/diag.log",
+            UiHelper.C_BG_PILL, UiHelper.C_CYAN, 10, 5, 10.5f);
+        bExport.setOnClickListener(v -> runExportLogAsync());
+        TextView bClear = UiHelper.pillButton(this, "Xóa log",
+            UiHelper.C_RED_DARK, UiHelper.C_TEXT_MAIN, 10, 5, 10.5f);
+        bClear.setOnClickListener(v -> {
+            diagLog.clear();
+            renderPanel(true);
+        });
+        logBtns.addView(bExport);
+        logBtns.addView(bClear, marginLp(6, 0, 0, 0));
+        logCard.addView(logBtns);
+        contentHost.addView(logCard, cardLp());
+    }
+
+    private void addHealthBadge(LinearLayout row, String label, boolean ok, boolean addLeftMargin) {
+        TextView tv = UiHelper.pillButton(this,
+            label + (ok ? " ✓" : " ✗"),
+            ok ? UiHelper.C_GREEN_DARK : UiHelper.C_RED_DARK,
+            UiHelper.C_TEXT_MAIN, 4, 5, 10f);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        if (addLeftMargin) lp.leftMargin = UiHelper.dp(this, 4);
+        row.addView(tv, lp);
     }
 
     private void addSectionTitle(String text) {

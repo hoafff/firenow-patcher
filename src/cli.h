@@ -10,6 +10,7 @@ typedef struct {
     int  explicit_pid;
     bool no_stealth;
     bool force;
+    bool emit_kv;
     char data_dir[256];
     char combo_path[300];
 } CliOptions;

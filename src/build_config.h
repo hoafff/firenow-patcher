@@ -16,7 +16,7 @@
 //               (PT_LOAD[1] vaddr = 0x00000000).
 // ============================================================================
 
-#define FNP_VERSION             "4.6.1-ext1"
+#define FNP_VERSION             "4.6.2-ext1"
 #define FNP_TARGET_PKG          "com.dxx.firenow"
 #define FNP_TARGET_BUILD        "v5.4.1 (1670)"
 #define FNP_EXPECTED_VER_CODE   1670
