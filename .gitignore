@@ -1,0 +1,11 @@
+# Build outputs & downloaded Android SDK tools
+build/
+build_cmake/
+.sdk/
+
+# Local signing keystores & binaries
+overlay_app/*.keystore
+overlay_app/*.jks
+*.apk
+*.o
+*.d
