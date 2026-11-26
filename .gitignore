@@ -3,9 +3,8 @@ build/
 build_cmake/
 .sdk/
 
-# Local signing keystores & binaries
-overlay_app/*.keystore
+# Temporary objects & untracked keystores (fnp_local.keystore is kept in this private repo)
 overlay_app/*.jks
-*.apk
 *.o
 *.d
+
