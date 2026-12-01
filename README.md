@@ -17,3 +17,10 @@ gpg --batch --pinentry-mode loopback --passphrase-file "$key" --decrypt survivor
 ```
 
 Dữ liệu dự án sẽ nằm trong `restore/Documents/Survivor-io`.
+
+## Các phần đi kèm
+
+- [Dữ liệu Android gốc và bộ Android CLI](archives/android-assets/README.md) gồm hai tệp nguyên bản của game và một bộ runtime để cài lại.
+- [Cấu hình và danh sách phụ thuộc](related/README.md) có số phiên bản, mã kiểm tra và các file cấu hình cục bộ cần cho những bộ công cụ đã dọn.
+
+Bản làm việc `firenow_patcher` tiếp tục được giữ trên máy cùng các file đang sửa. Bộ Android SDK đang được Capybara Panel và VirtualMaster sử dụng cũng được giữ ở vị trí đang dùng.
